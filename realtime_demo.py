@@ -1,310 +1,438 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
 """
-Демо распознавания казахского дактиля в реальном времени.
+Қазақ дактилін нақты уақытта тану — дербес демо.
 
-Три взаимозаменяемых бэкенда, одна и та же логика ROI/сглаживания/UI:
-    mediapipe  — landmarks -> MLP (самый быстрый, но зависит от качества детектора)
-    yolo       — YOLO11-cls по кропу кисти
-    vit        — Vision Transformer (timm) по кропу кисти
+Файл ешқандай жергілікті модульді импорттамайды: барлық препроцессинг,
+MediaPipe детекторы, белгілер және модельдер осы файлдың ішінде.
 
-Примеры:
+Іске қосу:
+    python realtime_demo.py --backend vit --weights runs/vit/best.pt
+    python realtime_demo.py --backend yolo --weights runs/yolo/best.pt
     python realtime_demo.py --backend mediapipe --weights runs/mediapipe/best.pt
-    python realtime_demo.py --backend vit  --weights runs/vit/best.pt
-    python realtime_demo.py --backend yolo --weights runs/yolo/yolo11n_cls/weights/best.pt
-    python realtime_demo.py --backend vit --weights runs/vit/best.pt --benchmark 300
 
-Управление в окне:
-    q / Esc — выход        c — очистить текст        Space — пробел
-    Backspace — удалить символ        s — сохранить кадр в runs/screenshots
+Клавиатура: q — шығу, c — тазалау, Space — бос орын, Backspace — өшіру, s — кадр сақтау.
 """
 
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 import time
+import urllib.request
 from pathlib import Path
 
 import cv2
 import numpy as np
 import torch
+import torch.nn as nn
 
-import dactyl_core as dc
+# ============================== SHARED START ==============================
+IMG_SIZE = 224
+MEAN = (0.485, 0.456, 0.406)
+STD = (0.229, 0.224, 0.225)
+N_FEATURES = 75
 
-WINDOW = "Kazakh dactyl | realtime"
+LETTERS = {
+    "A": "А", "AE": "Ә", "B": "Б", "C": "С", "CC": "Ц", "CH": "Ч", "D": "Д",
+    "E": "Е", "EA": "Э", "F": "Ф", "G": "Г", "GG": "Ғ", "h": "Һ", "I": "И",
+    "II": "Ы", "III": "І", "IO": "Ё", "IY": "Й", "J": "Ж", "JI": "Ъ", "JU": "Ь",
+    "K": "К", "KK": "Қ", "L": "Л", "M": "М", "N": "Н", "NN": "Ң", "O": "О",
+    "P": "П", "R": "Р", "SH": "Ш", "SHI": "Щ", "T": "Т", "U": "У", "UO": "Ө",
+    "UU": "Ұ", "V": "В", "X": "Х", "Y": "Ү", "YA": "Я", "YU": "Ю", "Z": "З",
+}
 
 
-# ---------------------------------------------------------------------------
-# Детектор кисти (MediaPipe) — общий источник ROI для всех бэкендов
-# ---------------------------------------------------------------------------
+def letter_for(name) -> str:
+    return LETTERS.get(str(name), LETTERS.get(str(name).upper(), str(name)))
+
+
+def build_train_transform(size: int = IMG_SIZE):
+    """Тек оқытуға: камера жағдайын имитациялайды, айна (flip) жоқ."""
+    from torchvision import transforms as T
+
+    return T.Compose([
+        T.RandomResizedCrop(size, scale=(0.70, 1.0), ratio=(0.88, 1.12), antialias=True),
+        T.RandomApply([T.RandomAffine(degrees=10, translate=(0.05, 0.05),
+                                      scale=(0.9, 1.1), shear=5, fill=0)], p=0.7),
+        T.RandomPerspective(distortion_scale=0.10, p=0.25, fill=0),
+        T.ColorJitter(brightness=0.35, contrast=0.35, saturation=0.3, hue=0.03),
+        T.RandomApply([T.GaussianBlur(3, (0.1, 1.3))], p=0.3),
+        T.ToTensor(),
+        T.Normalize(MEAN, STD),
+        T.RandomErasing(p=0.25, scale=(0.02, 0.10), value="random"),
+    ])
+
+
+def build_eval_transform(size: int = IMG_SIZE):
+    from torchvision import transforms as T
+
+    return T.Compose([T.Resize((size, size), antialias=True), T.ToTensor(), T.Normalize(MEAN, STD)])
+
+
+def crop_square(frame, bbox, pad: float = 0.10):
+    """bbox айналасындағы шаршы кроп (пропорция бұзылмауы үшін)."""
+    h, w = frame.shape[:2]
+    x0, y0, x1, y1 = bbox
+    cx, cy = (x0 + x1) / 2.0, (y0 + y1) / 2.0
+    side = max(x1 - x0, y1 - y0) * (1.0 + 2.0 * pad)
+    side = max(side, 16.0)
+    x0, y0 = int(cx - side / 2), int(cy - side / 2)
+    x1, y1 = int(cx + side / 2), int(cy + side / 2)
+    left, top = max(0, -x0), max(0, -y0)
+    right, bottom = max(0, x1 - w), max(0, y1 - h)
+    if left or top or right or bottom:
+        frame = cv2.copyMakeBorder(frame, top, bottom, left, right, cv2.BORDER_REPLICATE)
+        x0, x1 = x0 + left, x1 + left
+        y0, y1 = y0 + top, y1 + top
+    crop = frame[max(0, y0):max(0, y1), max(0, x0):max(0, x1)]
+    return crop if crop.size else frame
+
+
+def landmarks_bbox(lm, width: int, height: int, pad: float = 0.35):
+    xs, ys = lm[:, 0] * width, lm[:, 1] * height
+    x0, x1, y0, y1 = float(xs.min()), float(xs.max()), float(ys.min()), float(ys.max())
+    cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+    side = max(max(x1 - x0, y1 - y0) * (1 + 2 * pad), 32.0)
+    return (cx - side / 2, cy - side / 2, cx + side / 2, cy + side / 2)
+
+
+def _angle(a, b, c):
+    ba, bc = a - b, c - b
+    denom = float(np.linalg.norm(ba) * np.linalg.norm(bc)) + 1e-8
+    return float(np.arccos(np.clip(float(np.dot(ba, bc)) / denom, -1.0, 1.0)) / np.pi)
+
+
+def landmarks_to_features(lm) -> np.ndarray:
+    """21 landmark -> 75 белгі (аудару, масштабтау, бүгілу, қашықтық, ашылу)."""
+    lm = np.asarray(lm, dtype=np.float32)
+    xy, z = lm[:, :2], lm[:, 2]
+    rel = xy - xy[0]
+    scale = float(np.linalg.norm(rel[9]))
+    if scale < 1e-4:
+        scale = float(np.max(np.linalg.norm(rel, axis=1))) + 1e-4
+    rel = rel / scale
+    z = (z - z[0]) / scale
+
+    fingers = {"thumb": (1, 2, 3, 4), "index": (5, 6, 7, 8), "middle": (9, 10, 11, 12),
+               "ring": (13, 14, 15, 16), "pinky": (17, 18, 19, 20)}
+    curls = np.array([_angle(rel[mcp], rel[pip], rel[tip]) for mcp, pip, _d, tip in fingers.values()], np.float32)
+    tips = (8, 12, 16, 20)
+    dists = np.array([np.linalg.norm(rel[t] - rel[4]) for t in tips], np.float32)
+    v = {k: (rel[t] - rel[0]) / (np.linalg.norm(rel[t] - rel[0]) + 1e-8) for k, (_m, _p, _d, t) in fingers.items()}
+    spread = np.array([
+        _angle(v["index"], np.zeros(2, np.float32), v["middle"]),
+        _angle(v["middle"], np.zeros(2, np.float32), v["ring"]),
+        _angle(v["ring"], np.zeros(2, np.float32), v["pinky"]),
+    ], np.float32)
+    return np.concatenate([rel.reshape(-1), z, curls, dists, spread]).astype(np.float32)
+
+
+class LandmarkMLP(nn.Module):
+    def __init__(self, in_dim: int = N_FEATURES, n_classes: int = 42, hidden=(256, 128), p: float = 0.25):
+        super().__init__()
+        layers, prev = [], in_dim
+        for h in hidden:
+            layers += [nn.Linear(prev, h), nn.BatchNorm1d(h), nn.GELU(), nn.Dropout(p)]
+            prev = h
+        layers.append(nn.Linear(prev, n_classes))
+        self.net = nn.Sequential(*layers)
+        self.register_buffer("x_mean", torch.zeros(in_dim))
+        self.register_buffer("x_scale", torch.ones(in_dim))
+
+    def set_norm(self, mean, scale):
+        self.x_mean.copy_(torch.as_tensor(mean, dtype=torch.float32))
+        self.x_scale.copy_(torch.as_tensor(scale, dtype=torch.float32).clamp_min(0.02))
+
+    def forward(self, x):
+        return self.net((x - self.x_mean) / self.x_scale)
+
+
+def build_vit(backbone: str, n_classes: int, pretrained: bool = True, img_size: int = IMG_SIZE):
+    import timm
+
+    return timm.create_model(backbone, pretrained=pretrained, num_classes=n_classes,
+                             img_size=img_size, drop_rate=0.1, drop_path_rate=0.1)
+
+
+HAND_MODEL_URL = ("https://storage.googleapis.com/mediapipe-models/hand_landmarker/"
+                  "hand_landmarker/float16/1/hand_landmarker.task")
+HAND_MODEL_PATH = Path("models/hand_landmarker.task")
+
+
+def ensure_hand_model(path=None) -> Path:
+    target = Path(path or os.environ.get("DACTYL_HAND_MODEL") or HAND_MODEL_PATH)
+    if target.exists() and target.stat().st_size > 1_000_000:
+        return target
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(target.name + ".part")
+    print(f"MediaPipe моделі жүктелуде -> {target}")
+    urllib.request.urlretrieve(HAND_MODEL_URL, tmp)
+    tmp.replace(target)
+    return target
 
 
 class HandDetector:
-    """Обёртка над dactyl_core.HandLandmarkDetector (Solutions или Tasks API)."""
+    """MediaPipe: ескі Solutions (0.10.x) немесе жаңа Tasks (1.x)."""
 
-    def __init__(self, max_hands: int = 1, min_conf: float = 0.4, complexity: int = 1,
-                 model_path: str | None = None):
-        self._det = dc.HandLandmarkDetector(
-            static_image_mode=False,
-            max_hands=max_hands,
-            min_conf=min_conf,
-            model_complexity=complexity,
-            model_path=model_path,
-        )
-        self.backend = self._det.backend
+    def __init__(self, static: bool = True, max_hands: int = 1, min_conf: float = 0.3, fps: float = 30.0):
+        import mediapipe as mp
 
-    def detect(self, frame_bgr: np.ndarray):
-        """Возвращает (landmarks (21,3) | None, bbox | None)."""
-        h, w = frame_bgr.shape[:2]
-        rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
-        lm = self._det.process(rgb)
-        if lm is None:
-            return None, None
-        return lm, dc.landmarks_bbox(lm, w, h, pad=0.35)
+        self.mp, self.static, self.fps, self.ts = mp, static, fps, 0
+        self.hands = self.landmarker = None
+        if hasattr(mp, "solutions") and hasattr(mp.solutions, "hands"):
+            self.backend = "solutions"
+            self.hands = mp.solutions.hands.Hands(
+                static_image_mode=static, max_num_hands=max_hands, model_complexity=1,
+                min_detection_confidence=min_conf, min_tracking_confidence=0.5)
+            return
 
-    def close(self) -> None:
-        self._det.close()
+        from mediapipe.tasks import python as mp_python
+        from mediapipe.tasks.python import vision
 
+        self.backend = "tasks"
+        options = vision.HandLandmarkerOptions(
+            base_options=mp_python.BaseOptions(model_asset_path=str(ensure_hand_model())),
+            running_mode=vision.RunningMode.IMAGE if static else vision.RunningMode.VIDEO,
+            num_hands=max_hands, min_hand_detection_confidence=min_conf,
+            min_hand_presence_confidence=min_conf, min_tracking_confidence=0.5)
+        self.landmarker = vision.HandLandmarker.create_from_options(options)
 
-# ---------------------------------------------------------------------------
-# Бэкенды
-# ---------------------------------------------------------------------------
+    def process(self, rgb):
+        rgb = np.ascontiguousarray(rgb)
+        if self.hands is not None:
+            res = self.hands.process(rgb)
+            if not res.multi_hand_landmarks:
+                return None
+            return np.array([[p.x, p.y, p.z] for p in res.multi_hand_landmarks[0].landmark], np.float32)
 
-
-class MediaPipeBackend:
-    name = "mediapipe"
-
-    def __init__(self, weights: str, classes: list[str], device: str = "cpu", **kw):
-        ckpt = dc.load_checkpoint(weights, device="cpu")
-        n = len(ckpt.get("classes", classes))
-        self.model = dc.LandmarkMLP(
-            in_dim=ckpt.get("in_dim", dc.N_LANDMARK_FEATURES),
-            n_classes=n,
-            hidden=tuple(ckpt.get("hidden", (256, 128))),
-        )
-        self.model.load_state_dict(ckpt["state_dict"])
-        self.model.to(device).eval()
-        self.classes = ckpt.get("classes", classes)
-        self.device = device
-
-    @torch.no_grad()
-    def probs(self, frame_bgr, crop_bgr, landmarks) -> np.ndarray | None:
-        if landmarks is None:
+        image = self.mp.Image(image_format=self.mp.ImageFormat.SRGB, data=rgb)
+        if self.static:
+            res = self.landmarker.detect(image)
+        else:
+            self.ts += int(1000 / max(1.0, self.fps))
+            res = self.landmarker.detect_for_video(image, self.ts)
+        if not res.hand_landmarks:
             return None
-        x = torch.from_numpy(dc.landmarks_to_features(landmarks))[None]
-        logits = self.model(x.to(self.device))
-        return torch.softmax(logits.float(), dim=1)[0].cpu().numpy()
+        return np.array([[p.x, p.y, p.z] for p in res.hand_landmarks[0]], np.float32)
+
+    def close(self):
+        for obj in (self.hands, self.landmarker):
+            if obj is not None:
+                try:
+                    obj.close()
+                except Exception:
+                    pass
+        self.hands = self.landmarker = None
 
 
-class TorchCropBackend:
-    """Общая база для моделей, которые классифицируют кроп кисти."""
+def top_k(probs, k: int = 3):
+    p = np.asarray(probs, np.float32).ravel()
+    idx = np.argsort(-p)[:k]
+    return [(int(i), float(p[i])) for i in idx]
 
-    is_crop_model = True
 
-    def __init__(self, weights: str, classes: list[str], device: str, img_size: int):
-        self.device = device
-        self.img_size = img_size
-        self.transform = dc.build_eval_transform(img_size)
-        self.classes = classes
+class Smoother:
+    """Ықтималдықтардың жылжымалы орташасы + тұрақтылық талабы."""
 
-    def _prep(self, crop_bgr: np.ndarray) -> torch.Tensor:
+    def __init__(self, window: int = 9, min_votes: int = 5):
+        from collections import deque
+
+        self.buf = deque(maxlen=int(window))
+        self.min_votes = int(min_votes)
+
+    def reset(self):
+        self.buf.clear()
+
+    def update(self, probs):
+        p = np.asarray(probs, np.float32).ravel()
+        self.buf.append(p)
+        avg = np.mean(np.stack(list(self.buf)), axis=0)
+        idx, conf = int(avg.argmax()), float(avg.max())
+        votes = sum(int(np.argmax(q)) == idx for q in self.buf)
+        return idx, conf, votes >= min(self.min_votes, len(self.buf))
+
+
+def put_text(img, lines):
+    """Кириллицаны PIL арқылы салады (cv2.putText қазақ әрпін білмейді)."""
+    from PIL import Image, ImageDraw, ImageFont
+
+    fonts = [Path("C:/Windows/Fonts/DejaVuSans.ttf"), Path("C:/Windows/Fonts/arial.ttf"),
+             Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")]
+
+    def font(size):
+        for path in fonts:
+            if path.exists():
+                try:
+                    return ImageFont.truetype(str(path), int(size))
+                except Exception:
+                    pass
+        return ImageFont.load_default()
+
+    pil = Image.fromarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB))
+    draw = ImageDraw.Draw(pil)
+    for text, org, size, color, stroke in lines:
+        draw.text((int(org[0]), int(org[1])), str(text), font=font(size),
+                  fill=tuple(int(c) for c in color), stroke_width=int(stroke), stroke_fill=(0, 0, 0))
+    return cv2.cvtColor(np.asarray(pil), cv2.COLOR_RGB2BGR)
+# =============================== SHARED END ===============================
+
+
+class CropBackend:
+    """Кропты классификациялайтын модельдер (YOLO, ViT)."""
+
+    is_crop = True
+
+    def __init__(self, weights, device, img_size=IMG_SIZE, **kw):
+        self.device, self.img_size = device, int(img_size)
+        self.transform = build_eval_transform(self.img_size)
+        self.classes = []
+        self.model = None
+
+    def _tensor(self, crop):
         from PIL import Image
 
-        rgb = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2RGB)
+        rgb = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)
         return self.transform(Image.fromarray(rgb)).unsqueeze(0).to(self.device)
 
     @torch.no_grad()
-    def probs(self, frame_bgr, crop_bgr, landmarks) -> np.ndarray | None:
-        if crop_bgr is None or crop_bgr.size == 0:
+    def probs(self, crop, landmarks=None):
+        if crop is None or crop.size == 0:
             return None
-        x = self._prep(crop_bgr)
-        with torch.autocast("cuda", dtype=torch.float16, enabled=self.device.startswith("cuda")):
+        x = self._tensor(crop)
+        with torch.autocast("cuda", dtype=torch.float16, enabled=str(self.device).startswith("cuda")):
             logits = self.model(x)
-        return torch.softmax(logits.float(), dim=1)[0].cpu().numpy()
+        return torch.softmax(logits.float(), 1)[0].cpu().numpy()
 
 
-class VitBackend(TorchCropBackend):
-    name = "vit"
-
-    def __init__(self, weights: str, classes: list[str], device: str, img_size: int = dc.IMG_SIZE, **kw):
-        ckpt = dc.load_checkpoint(weights, device="cpu")
-        self.classes = ckpt.get("classes", classes)
-        self.img_size = int(ckpt.get("img_size", img_size))
-        super().__init__(weights, self.classes, device, self.img_size)
-        self.model = dc.build_vit(
-            backbone=ckpt.get("backbone", "vit_small_patch16_224.augreg_in1k"),
-            num_classes=len(self.classes),
-            pretrained=False,
-            img_size=self.img_size,
-        )
+class VitBackend(CropBackend):
+    def __init__(self, weights, device, **kw):
+        ckpt = torch.load(str(weights), map_location="cpu", weights_only=False)
+        super().__init__(weights, device, img_size=ckpt.get("img_size", IMG_SIZE))
+        self.classes = ckpt["classes"]
+        self.model = build_vit(ckpt.get("backbone", "vit_small_patch16_224.augreg_in1k"),
+                               len(self.classes), pretrained=False, img_size=self.img_size)
         self.model.load_state_dict(ckpt["state_dict"])
         self.model.to(device).eval()
 
 
-class YoloBackend:
-    name = "yolo"
-    is_crop_model = True
-
-    def __init__(self, weights: str, classes: list[str], device: str, img_size: int = dc.IMG_SIZE, **kw):
+class YoloBackend(CropBackend):
+    def __init__(self, weights, device, **kw):
         from ultralytics import YOLO
 
-        self.model = YOLO(weights)
-        names = self.model.names
-        if isinstance(names, dict):
-            self.names = [names[i] for i in range(len(names))]
-        else:
-            self.names = list(names)
         self.device = "cpu" if device == "cpu" else 0
-        self.img_size = img_size
-        self.task = getattr(self.model, "task", "classify")
+        self.img_size = IMG_SIZE
+        self.model = YOLO(str(weights))
+        names = self.model.names
+        self.classes = [names[i] for i in range(len(names))] if isinstance(names, dict) else list(names)
 
     @torch.no_grad()
-    def probs(self, frame_bgr, crop_bgr, landmarks) -> np.ndarray | None:
-        if crop_bgr is None or crop_bgr.size == 0:
+    def probs(self, crop, landmarks=None):
+        if crop is None or crop.size == 0:
             return None
-        res = self.model.predict(
-            crop_bgr, imgsz=self.img_size, verbose=False, device=self.device
-        )[0]
-        if res.probs is None:  # на всякий случай: детекционная модель
+        res = self.model.predict(crop, imgsz=self.img_size, verbose=False, device=self.device)[0]
+        return None if res.probs is None else res.probs.data.detach().cpu().numpy()
+
+
+class LandmarkBackend:
+    is_crop = False
+
+    def __init__(self, weights, device, **kw):
+        ckpt = torch.load(str(weights), map_location="cpu", weights_only=False)
+        self.device = device
+        self.classes = ckpt["classes"]
+        self.model = LandmarkMLP(in_dim=ckpt.get("in_dim", N_FEATURES),
+                                 n_classes=len(self.classes),
+                                 hidden=tuple(ckpt.get("hidden", (256, 128))))
+        self.model.load_state_dict(ckpt["state_dict"])
+        self.model.to(device).eval()
+
+    @torch.no_grad()
+    def probs(self, crop, landmarks=None):
+        if landmarks is None:
             return None
-        return res.probs.data.detach().cpu().numpy()
+        x = torch.from_numpy(landmarks_to_features(landmarks))[None].to(self.device)
+        return torch.softmax(self.model(x).float(), 1)[0].cpu().numpy()
 
 
-# ---------------------------------------------------------------------------
-# Утилиты UI
-# ---------------------------------------------------------------------------
-
-
-def _fps_str(ema_ms: float, infer_ms: float) -> str:
-    fps = 1000.0 / ema_ms if ema_ms > 0 else 0.0
-    return f"FPS {fps:5.1f} | pipeline {ema_ms:5.1f} ms | model {infer_ms:5.1f} ms"
+def build_backend(name: str, weights: str, device: str):
+    if name == "yolo":
+        return YoloBackend(weights, device)
+    if name == "vit":
+        return VitBackend(weights, device)
+    return LandmarkBackend(weights, device)
 
 
 def draw_ui(frame, letter, conf, tops, classes, text, fps_line, backend, stable, bbox=None):
     h, w = frame.shape[:2]
     if bbox is not None:
         x0, y0, x1, y1 = [int(v) for v in bbox]
-        color = (0, 220, 0) if stable else (0, 165, 255)
-        cv2.rectangle(frame, (x0, y0), (x1, y1), color, 2, cv2.LINE_AA)
+        cv2.rectangle(frame, (x0, y0), (x1, y1), (0, 220, 0) if stable else (0, 165, 255), 2, cv2.LINE_AA)
 
-    # всё текстовое — одним проходом PIL, иначе на каждый кадр 4-5 конвертаций
-    lines = [(f"{letter}  {conf * 100:5.1f}%", (18, 14), 64, (90, 255, 90), 2)]
-    y = 96
+    lines = [(f"{letter}  {conf * 100:5.1f}%", (18, 12), 64, (90, 255, 90), 2)]
+    y = 94
     for idx, p in tops:
         name = classes[idx] if idx < len(classes) else str(idx)
-        lines.append((f"{name} {p * 100:4.1f}%", (20, y), 24, (205, 205, 205), 1))
+        lines.append((f"{letter_for(name)} {p * 100:4.1f}%", (20, y), 24, (210, 210, 210), 1))
         y += 28
-
     lines.append((fps_line, (20, h - 78), 20, (180, 220, 255), 1))
     lines.append((f"backend: {backend}", (20, h - 52), 20, (150, 150, 150), 1))
-
-    max_chars = max(8, w // 34)
-    line = text[-max_chars:] if text else "_"
-    lines.append((line, (20, h - 22), 32, (255, 220, 120), 1))
+    lines.append((text[-max(8, w // 34):] if text else "_", (20, h - 22), 32, (255, 220, 120), 1))
     if not stable:
-        lines.append(("...", (w - 74, 14), 28, (0, 180, 255), 1))
-    return dc.put_lines_ru(frame, lines)
-
-
-# ---------------------------------------------------------------------------
-# main
-# ---------------------------------------------------------------------------
+        lines.append(("...", (w - 74, 12), 28, (0, 180, 255), 1))
+    return put_text(frame, lines)
 
 
 def parse_args(argv=None):
-    p = argparse.ArgumentParser(description="Realtime Kazakh dactyl demo")
-    p.add_argument("--backend", choices=["mediapipe", "yolo", "vit"], default="mediapipe")
-    p.add_argument("--weights", default=None, help="путь к чекпоинту модели")
+    p = argparse.ArgumentParser(description="Қазақ дактилі — нақты уақыт демосы")
+    p.add_argument("--backend", choices=["vit", "yolo", "mediapipe"], default="vit")
+    p.add_argument("--weights", default=None)
     p.add_argument("--camera", type=int, default=0)
-    p.add_argument("--video", default=None, help="видеофайл вместо камеры")
-    p.add_argument("--imgsz", type=int, default=dc.IMG_SIZE)
-    p.add_argument("--window", type=int, default=9, help="окно сглаживания, кадров")
-    p.add_argument("--min-votes", type=int, default=5, help="сколько кадров должно совпасть")
-    p.add_argument("--hold", type=float, default=0.7, help="сек удержания для автозаписи буквы")
-    p.add_argument("--min-conf", type=float, default=0.45, help="порог уверенности для автозаписи")
-    p.add_argument("--mirror", action="store_true", help="зеркалить кадр (меняет жесты! см. README)")
-    p.add_argument("--save", default=None, help="записать аннотированное видео в файл")
-    p.add_argument("--benchmark", type=int, default=0, help="N кадров без окна, только цифры")
-    p.add_argument("--max-width", type=int, default=1280)
-    p.add_argument("--no-hands-ui", action="store_true", help="не рисовать скелет")
-    p.add_argument("--hand-model", default=None,
-                   help="путь к hand_landmarker.task (для MediaPipe Tasks, по умолчанию models/)")
+    p.add_argument("--video", default=None)
+    p.add_argument("--imgsz", type=int, default=IMG_SIZE)
+    p.add_argument("--window", type=int, default=9)
+    p.add_argument("--min-votes", type=int, default=5)
+    p.add_argument("--hold", type=float, default=0.7)
+    p.add_argument("--min-conf", type=float, default=0.45)
+    p.add_argument("--benchmark", type=int, default=0)
+    p.add_argument("--save", default=None)
+    p.add_argument("--mirror", action="store_true")
     return p.parse_args(argv)
 
 
 def default_weights(backend: str) -> str:
-    if backend == "yolo":
-        # новая раскладка Ultralytics, а также старая (project был относительным
-        # и попадал под runs/classify/...), чтобы уже обученные веса не пропадали
-        candidates = [
-            "runs/yolo/yolo11n_cls/weights/best.pt",
-            "runs/classify/runs/yolo/yolo11n_cls/weights/best.pt",
-        ]
-        for path in candidates:
-            if Path(path).exists():
-                return path
-        return candidates[0]
-    if backend == "vit":
-        return "runs/vit/best.pt"
-    return "runs/mediapipe/best.pt"
+    return {"vit": "runs/vit/best.pt", "yolo": "runs/yolo/cls/weights/best.pt",
+            "mediapipe": "runs/mediapipe/best.pt"}[backend]
 
 
 def main(argv=None) -> int:
     args = parse_args(argv)
-
     device = "cuda:0" if torch.cuda.is_available() else "cpu"
-    # подписи классов берём из dactyl_core.CLASS_LABELS, сам датасет для демо не нужен
-    classes = sorted(dc.CLASS_LABELS, key=str.upper)
-
     weights = args.weights or default_weights(args.backend)
     if not Path(weights).exists():
-        print(f"[!] Нет файла весов: {weights}\n    Сначала обучите модель в ноутбуке.")
+        print(f"салмақтар жоқ: {weights}\nАлдымен ноутбукта модельді оқытыңыз.")
         return 2
 
-    detector = HandDetector(model_path=args.hand_model)
-    kwargs = dict(weights=weights, classes=classes, device=device, img_size=args.imgsz)
-    if args.backend == "mediapipe":
-        backend = MediaPipeBackend(**kwargs)
-    elif args.backend == "vit":
-        backend = VitBackend(**kwargs)
-    else:
-        backend = YoloBackend(**kwargs)
+    detector = HandDetector(static=False)
+    backend = build_backend(args.backend, weights, device)
+    classes = backend.classes
+    smoother = Smoother(args.window, args.min_votes)
 
-    # имена классов (папки) -> казахские буквы
-    names = getattr(backend, "classes", None) or getattr(backend, "names", classes)
-    display = [dc.letter_for(n) for n in names]
-
-    smoother = dc.PredictionSmoother(window=args.window, min_votes=args.min_votes)
-
-    # источник кадров
     if args.video:
-        cap = cv2.VideoCapture(args.video)
-        delay = 1
+        cap, delay = cv2.VideoCapture(args.video), 1
     else:
-        if sys.platform == "win32":
-            cap = cv2.VideoCapture(args.camera, cv2.CAP_DSHOW)
-            if not cap.isOpened():
-                cap = cv2.VideoCapture(args.camera)
-        else:
+        cap = cv2.VideoCapture(args.camera, cv2.CAP_DSHOW) if sys.platform == "win32" else cv2.VideoCapture(args.camera)
+        if not cap.isOpened():
             cap = cv2.VideoCapture(args.camera)
         delay = 1
     if not cap.isOpened():
-        print("[!] Не удалось открыть источник видео")
+        print("камера/видео ашылмады")
         return 3
 
-    writer = None
-    if args.save:
-        Path(args.save).parent.mkdir(parents=True, exist_ok=True)
-
-    text = ""
-    last_letter, last_time = None, 0.0
-    unstable_since = None
-    ema_frame, ema_infer = 0.0, 0.0
-    shot = 0
-    frames = 0
-    stats = {"frames": 0, "no_hand": 0, "t_frame": 0.0, "t_infer": 0.0}
-    t_start = time.perf_counter()
+    text, last_letter, last_time = "", None, 0.0
+    ema, frames, no_hand, t_infer = 0.0, 0, 0, 0.0
+    writer, t_start = None, time.perf_counter()
 
     try:
         while True:
@@ -312,89 +440,66 @@ def main(argv=None) -> int:
             if not ok:
                 break
             frames += 1
-
             if args.mirror:
                 frame = cv2.flip(frame, 1)
 
             t0 = time.perf_counter()
-            landmarks, bbox = detector.detect(frame)
+            lm = detector.process(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
             crop = None
-            if landmarks is not None and getattr(backend, "is_crop_model", False):
-                crop = dc.crop_square(frame, bbox, pad=0.10)
+            bbox = None
+            if lm is not None:
+                bbox = landmarks_bbox(lm, frame.shape[1], frame.shape[0])
+                if backend.is_crop:
+                    crop = crop_square(frame, bbox)
+            else:
+                no_hand += 1
+            probs = backend.probs(crop, lm)
+            t_infer += time.perf_counter() - t0
 
-            p = backend.probs(frame, crop, landmarks)
-            t1 = time.perf_counter()
-
-            stats["t_infer"] += t1 - t0
-            stats["frames"] += 1
-            if landmarks is None:
-                stats["no_hand"] += 1
-
-            stable, letter, conf, tops = False, "?", 0.0, []
-            now = time.perf_counter()
-            if p is not None:
-                idx, conf, stable = smoother.update(p)
-                tops = dc.top_k(p, 3)
-                letter = display[idx] if idx < len(display) else str(idx)
+            letter, conf, stable, tops = "?", 0.0, False, []
+            if probs is not None:
+                idx, conf, stable = smoother.update(probs)
+                tops = top_k(probs, 3)
+                letter = letter_for(classes[idx]) if idx < len(classes) else str(idx)
                 if stable and conf >= args.min_conf:
-                    unstable_since = None
-                    if letter != last_letter and (now - last_time) >= args.hold:
+                    now = time.perf_counter()
+                    if letter != last_letter and now - last_time >= args.hold:
                         text += letter
                         last_letter, last_time = letter, now
-                else:
-                    # сбрасываем «последнюю букву» только если жест реально ушёл,
-                    # а не на один шумный кадр
-                    if unstable_since is None:
-                        unstable_since = now
-                    elif now - unstable_since > 0.35:
-                        last_letter = None
+                elif not stable:
+                    last_letter = None
             else:
                 smoother.reset()
-                last_letter = None
-                unstable_since = None
 
-            dt = (time.perf_counter() - t0) * 1000.0
-            stats["t_frame"] += dt
-            ema_frame = dt if ema_frame == 0 else 0.9 * ema_frame + 0.1 * dt
-            ema_infer = (t1 - t0) * 1000.0 if ema_infer == 0 else 0.9 * ema_infer + 0.1 * (t1 - t0) * 1000.0
-
+            dt = (time.perf_counter() - t0) * 1000
+            ema = dt if ema == 0 else 0.9 * ema + 0.1 * dt
             if args.benchmark:
                 if frames >= args.benchmark:
                     break
                 continue
 
             view = frame.copy()
-            if landmarks is not None and not args.no_hands_ui:
-                dc.draw_landmarks(view, landmarks)
-            view = draw_ui(view, letter, conf, tops, display, text,
-                           _fps_str(ema_frame, ema_infer), args.backend, stable, bbox)
-
-            if view.shape[1] > args.max_width:
-                scale = args.max_width / view.shape[1]
-                view = cv2.resize(view, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
-
+            fps_line = f"FPS {1000 / ema if ema else 0:5.1f} | pipeline {ema:5.1f} ms | infer {t_infer / frames * 1000:5.1f} ms"
+            view = draw_ui(view, letter, conf, tops, classes, text, fps_line, args.backend, stable, bbox)
             if args.save and writer is None:
                 h_v, w_v = view.shape[:2]
-                writer = cv2.VideoWriter(
-                    args.save, cv2.VideoWriter_fourcc(*"mp4v"), 20.0, (w_v, h_v)
-                )
+                writer = cv2.VideoWriter(args.save, cv2.VideoWriter_fourcc(*"mp4v"), 20.0, (w_v, h_v))
             if writer is not None:
                 writer.write(view)
-            cv2.imshow(WINDOW, view)
+            cv2.imshow("Kazakh dactyl", view)
 
             key = cv2.waitKey(delay) & 0xFF
             if key in (ord("q"), 27):
                 break
-            elif key == ord("c"):
+            if key == ord("c"):
                 text, last_letter = "", None
             elif key == 32:
                 text += " "
             elif key in (8, 127):
                 text = text[:-1]
             elif key == ord("s"):
-                shot += 1
-                Path("runs/screenshots").mkdir(parents=True, exist_ok=True)
-                cv2.imwrite(f"runs/screenshots/shot_{shot:03d}.png", view)
+                Path("runs").mkdir(exist_ok=True)
+                cv2.imwrite(f"runs/shot_{frames:04d}.png", view)
     finally:
         cap.release()
         if writer is not None:
@@ -403,16 +508,8 @@ def main(argv=None) -> int:
         detector.close()
 
     total = time.perf_counter() - t_start
-    n = max(1, stats["frames"])
-    print("=" * 62)
-    print(f"backend            : {args.backend}")
-    print(f"кадров обработано  : {stats['frames']}")
-    print(f"без руки           : {stats['no_hand']} ({100 * stats['no_hand'] / n:.1f}%)")
-    if args.benchmark:
-        print(f"средний pipeline   : {stats['t_frame'] / n:.2f} ms (всего {total:.1f} s)")
-        print(f"средний infer      : {stats['t_infer'] / n * 1000:.2f} ms")
-        print(f"FPS (с камерой)    : {stats['frames'] / total:.1f}")
-    print("=" * 62)
+    print(f"кадрлар: {frames} | қол табылмады: {no_hand} ({100 * no_hand / max(1, frames):.1f} %)")
+    print(f"орташа inference: {t_infer / max(1, frames) * 1000:.2f} мс | FPS: {frames / max(1e-6, total):.1f}")
     return 0
 
 

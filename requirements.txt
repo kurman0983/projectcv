@@ -1,38 +1,23 @@
 # ---------------------------------------------------------------------------
-# Казахский дактиль: распознавание в реальном времени
-# Python 3.11-3.14 (у автора: Windows 11, Python 3.12, видеокарта RTX 5060).
-#
-# PyTorch ставится ОТДЕЛЬНО, с CUDA 12.8 (нужно для RTX 50xx, Blackwell sm_120):
-#   python -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
-#   python -m pip install -r requirements.txt
+# Қазақ дактилі: ноутбук және демо
+# Python 3.11–3.14. PyTorch бөлек, cu128 индексімен орнатылады:
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
+#   pip install -r requirements.txt
 # ---------------------------------------------------------------------------
 
-# --- глубокое обучение ---
-torch>=2.7.0                # обучение и инференс ViT и MLP, GPU через CUDA
-torchvision>=0.22.0         # трансформы изображений и аугментации
+torch>=2.7.0                # ViT/MLP оқыту және инференс (CUDA)
+torchvision>=0.22.0         # сурет трансформдары
+ultralytics>=8.3.0          # YOLO11n-cls
+timm>=1.0.9                 # ViT-S/16
+mediapipe>=1.0.0            # Hand Landmarker (21 нүкте)
 
-# --- модели ---
-ultralytics>=8.3.0          # YOLO11n-cls: быстрый CNN-классификатор кропа кисти
-timm>=1.0.9                 # ViT-S/16 с ImageNet-весами: самая точная модель на пикселях
-mediapipe>=1.0.0            # поиск кисти и 21 точка (Hand Landmarker); на них строится MLP
+numpy>=1.26
+pandas>=2.0
+scikit-learn>=1.4           # метрикалар (F1, precision, recall)
+opencv-python>=4.9          # камера, кроп, сурет
+Pillow>=10.0                # кириллица мен суреттер
+matplotlib>=3.8             # графиктер, қателер матрицасы
+tqdm>=4.66                  # прогресс
 
-# --- данные, метрики, графики ---
-numpy>=1.26                 # массивы, признаки по landmarks
-pandas>=2.0                 # таблица разбиения train/val/test (splits.csv)
-scikit-learn>=1.4           # StratifiedGroupKFold (разбиение без утечки), метрики, F1
-opencv-python>=4.9          # камера, кропы, рисование скелета кисти
-Pillow>=10.0                # картинки, вывод казахских букв на кадр
-matplotlib>=3.8             # графики и матрицы ошибок
-seaborn>=0.13               # тепловые карты матриц ошибок
-tqdm>=4.66                  # полосы прогресса
-
-# --- экспорт ---
-onnx>=1.16                  # экспорт моделей в ONNX
-onnxruntime-gpu>=1.18       # ускоренный инференс (нужны CUDA 12 + cuDNN 9; иначе поставьте onnxruntime)
-
-# --- приложение ---
-streamlit>=1.40             # веб-страница с камерой: python -m streamlit run app.py
-
-# --- ноутбук ---
-jupyterlab>=4.1             # kazakh_dactyl_training.ipynb
-ipykernel>=6.29             # ядро Python для ноутбука
+jupyterlab>=4.1             # ноутбук
+ipykernel>=6.29
