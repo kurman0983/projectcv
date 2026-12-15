@@ -1,17 +1,7 @@
-#!/usr/bin/env python
-# -*- coding: utf-8 -*-
 """
-Қазақ дактилін нақты уақытта тану — дербес демо.
-
-Файл ешқандай жергілікті модульді импорттамайды: барлық препроцессинг,
-MediaPipe детекторы, белгілер және модельдер осы файлдың ішінде.
-
-Іске қосу:
     python realtime_demo.py --backend vit --weights runs/vit/best.pt
     python realtime_demo.py --backend yolo --weights runs/yolo/best.pt
     python realtime_demo.py --backend mediapipe --weights runs/mediapipe/best.pt
-
-Клавиатура: q — шығу, c — тазалау, Space — бос орын, Backspace — өшіру, s — кадр сақтау.
 """
 
 from __future__ import annotations
@@ -28,7 +18,6 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-# ============================== SHARED START ==============================
 IMG_SIZE = 224
 MEAN = (0.485, 0.456, 0.406)
 STD = (0.229, 0.224, 0.225)
@@ -72,7 +61,7 @@ def build_eval_transform(size: int = IMG_SIZE):
 
 
 def crop_square(frame, bbox, pad: float = 0.10):
-    """bbox айналасындағы шаршы кроп (пропорция бұзылмауы үшін)."""
+    """bbox айналасындағы шаршы кроп (пропорция бұзылмауы үшін)"""
     h, w = frame.shape[:2]
     x0, y0, x1, y1 = bbox
     cx, cy = (x0 + x1) / 2.0, (y0 + y1) / 2.0
@@ -105,7 +94,7 @@ def _angle(a, b, c):
 
 
 def landmarks_to_features(lm) -> np.ndarray:
-    """21 landmark -> 75 белгі (аудару, масштабтау, бүгілу, қашықтық, ашылу)."""
+    """21 landmark -> 75 белгі (аудару, масштабтау, бүгілу, қашықтық, ашылу)"""
     lm = np.asarray(lm, dtype=np.float32)
     xy, z = lm[:, :2], lm[:, 2]
     rel = xy - xy[0]
@@ -167,14 +156,14 @@ def ensure_hand_model(path=None) -> Path:
         return target
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.with_name(target.name + ".part")
-    print(f"MediaPipe моделі жүктелуде -> {target}")
+    print(f"Loading - {target}")
     urllib.request.urlretrieve(HAND_MODEL_URL, tmp)
     tmp.replace(target)
     return target
 
 
 class HandDetector:
-    """MediaPipe: ескі Solutions (0.10.x) немесе жаңа Tasks (1.x)."""
+    """MediaPipe"""
 
     def __init__(self, static: bool = True, max_hands: int = 1, min_conf: float = 0.3, fps: float = 30.0):
         import mediapipe as mp
@@ -227,14 +216,8 @@ class HandDetector:
         self.hands = self.landmarker = None
 
 
-def top_k(probs, k: int = 3):
-    p = np.asarray(probs, np.float32).ravel()
-    idx = np.argsort(-p)[:k]
-    return [(int(i), float(p[i])) for i in idx]
-
-
 class Smoother:
-    """Ықтималдықтардың жылжымалы орташасы + тұрақтылық талабы."""
+    """Ықтималдықтардың жылжымалы орташасы + тұрақтылық талабы"""
 
     def __init__(self, window: int = 9, min_votes: int = 5):
         from collections import deque
@@ -255,7 +238,7 @@ class Smoother:
 
 
 def put_text(img, lines):
-    """Кириллицаны PIL арқылы салады (cv2.putText қазақ әрпін білмейді)."""
+    """Кириллицаны PIL арқылы салады"""
     from PIL import Image, ImageDraw, ImageFont
 
     fonts = [Path("C:/Windows/Fonts/DejaVuSans.ttf"), Path("C:/Windows/Fonts/arial.ttf"),
@@ -276,11 +259,10 @@ def put_text(img, lines):
         draw.text((int(org[0]), int(org[1])), str(text), font=font(size),
                   fill=tuple(int(c) for c in color), stroke_width=int(stroke), stroke_fill=(0, 0, 0))
     return cv2.cvtColor(np.asarray(pil), cv2.COLOR_RGB2BGR)
-# =============================== SHARED END ===============================
 
 
 class CropBackend:
-    """Кропты классификациялайтын модельдер (YOLO, ViT)."""
+    """Кропты классификациялайтын модельдер (YOLO, ViT)"""
 
     is_crop = True
 
@@ -364,24 +346,13 @@ def build_backend(name: str, weights: str, device: str):
     return LandmarkBackend(weights, device)
 
 
-def draw_ui(frame, letter, conf, tops, classes, text, fps_line, backend, stable, bbox=None):
+def draw_ui(frame, letter):
+    """Тек болжанған әріпті кадр ортасына шығарады."""
     h, w = frame.shape[:2]
-    if bbox is not None:
-        x0, y0, x1, y1 = [int(v) for v in bbox]
-        cv2.rectangle(frame, (x0, y0), (x1, y1), (0, 220, 0) if stable else (0, 165, 255), 2, cv2.LINE_AA)
-
-    lines = [(f"{letter}  {conf * 100:5.1f}%", (18, 12), 64, (90, 255, 90), 2)]
-    y = 94
-    for idx, p in tops:
-        name = classes[idx] if idx < len(classes) else str(idx)
-        lines.append((f"{letter_for(name)} {p * 100:4.1f}%", (20, y), 24, (210, 210, 210), 1))
-        y += 28
-    lines.append((fps_line, (20, h - 78), 20, (180, 220, 255), 1))
-    lines.append((f"backend: {backend}", (20, h - 52), 20, (150, 150, 150), 1))
-    lines.append((text[-max(8, w // 34):] if text else "_", (20, h - 22), 32, (255, 220, 120), 1))
-    if not stable:
-        lines.append(("...", (w - 74, 12), 28, (0, 180, 255), 1))
-    return put_text(frame, lines)
+    size = max(40, min(w, h) // 3)
+    x = w // 2 - size // 3
+    y = h // 2 - size // 2
+    return put_text(frame, [(letter, (x, y), size, (90, 255, 90), 3)])
 
 
 def parse_args(argv=None):
@@ -393,8 +364,6 @@ def parse_args(argv=None):
     p.add_argument("--imgsz", type=int, default=IMG_SIZE)
     p.add_argument("--window", type=int, default=9)
     p.add_argument("--min-votes", type=int, default=5)
-    p.add_argument("--hold", type=float, default=0.7)
-    p.add_argument("--min-conf", type=float, default=0.45)
     p.add_argument("--benchmark", type=int, default=0)
     p.add_argument("--save", default=None)
     p.add_argument("--mirror", action="store_true")
@@ -402,7 +371,8 @@ def parse_args(argv=None):
 
 
 def default_weights(backend: str) -> str:
-    return {"vit": "runs/vit/best.pt", "yolo": "runs/yolo/cls/weights/best.pt",
+    return {"vit": "runs/vit/best.pt", 
+            "yolo": "runs/yolo/cls/weights/best.pt",
             "mediapipe": "runs/mediapipe/best.pt"}[backend]
 
 
@@ -411,7 +381,7 @@ def main(argv=None) -> int:
     device = "cuda:0" if torch.cuda.is_available() else "cpu"
     weights = args.weights or default_weights(args.backend)
     if not Path(weights).exists():
-        print(f"салмақтар жоқ: {weights}\nАлдымен ноутбукта модельді оқытыңыз.")
+        print(f"Error: {weights}\n")
         return 2
 
     detector = HandDetector(static=False)
@@ -430,8 +400,7 @@ def main(argv=None) -> int:
         print("камера/видео ашылмады")
         return 3
 
-    text, last_letter, last_time = "", None, 0.0
-    ema, frames, no_hand, t_infer = 0.0, 0, 0, 0.0
+    frames, no_hand, t_infer = 0, 0, 0.0
     writer, t_start = None, time.perf_counter()
 
     try:
@@ -456,31 +425,20 @@ def main(argv=None) -> int:
             probs = backend.probs(crop, lm)
             t_infer += time.perf_counter() - t0
 
-            letter, conf, stable, tops = "?", 0.0, False, []
+            letter = "?"
             if probs is not None:
-                idx, conf, stable = smoother.update(probs)
-                tops = top_k(probs, 3)
+                idx, _conf, _stable = smoother.update(probs)
                 letter = letter_for(classes[idx]) if idx < len(classes) else str(idx)
-                if stable and conf >= args.min_conf:
-                    now = time.perf_counter()
-                    if letter != last_letter and now - last_time >= args.hold:
-                        text += letter
-                        last_letter, last_time = letter, now
-                elif not stable:
-                    last_letter = None
             else:
                 smoother.reset()
 
-            dt = (time.perf_counter() - t0) * 1000
-            ema = dt if ema == 0 else 0.9 * ema + 0.1 * dt
             if args.benchmark:
                 if frames >= args.benchmark:
                     break
                 continue
 
             view = frame.copy()
-            fps_line = f"FPS {1000 / ema if ema else 0:5.1f} | pipeline {ema:5.1f} ms | infer {t_infer / frames * 1000:5.1f} ms"
-            view = draw_ui(view, letter, conf, tops, classes, text, fps_line, args.backend, stable, bbox)
+            view = draw_ui(view, letter)
             if args.save and writer is None:
                 h_v, w_v = view.shape[:2]
                 writer = cv2.VideoWriter(args.save, cv2.VideoWriter_fourcc(*"mp4v"), 20.0, (w_v, h_v))
@@ -491,13 +449,7 @@ def main(argv=None) -> int:
             key = cv2.waitKey(delay) & 0xFF
             if key in (ord("q"), 27):
                 break
-            if key == ord("c"):
-                text, last_letter = "", None
-            elif key == 32:
-                text += " "
-            elif key in (8, 127):
-                text = text[:-1]
-            elif key == ord("s"):
+            if key == ord("s"):
                 Path("runs").mkdir(exist_ok=True)
                 cv2.imwrite(f"runs/shot_{frames:04d}.png", view)
     finally:
@@ -508,8 +460,6 @@ def main(argv=None) -> int:
         detector.close()
 
     total = time.perf_counter() - t_start
-    print(f"кадрлар: {frames} | қол табылмады: {no_hand} ({100 * no_hand / max(1, frames):.1f} %)")
-    print(f"орташа inference: {t_infer / max(1, frames) * 1000:.2f} мс | FPS: {frames / max(1e-6, total):.1f}")
     return 0
 
 
