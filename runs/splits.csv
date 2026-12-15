@@ -1854,10 +1854,10 @@ C:\Users\Kurmangali\Documents\dataset\J\295.jpg,J,test,714
 C:\Users\Kurmangali\Documents\dataset\J\30.jpg,J,train,717
 C:\Users\Kurmangali\Documents\dataset\J\300.jpg,J,test,715
 C:\Users\Kurmangali\Documents\dataset\J\305.jpg,J,test,714
-C:\Users\Kurmangali\Documents\dataset\J\310.jpg,J,val,716
-C:\Users\Kurmangali\Documents\dataset\J\315.jpg,J,val,716
-C:\Users\Kurmangali\Documents\dataset\J\320.jpg,J,val,716
-C:\Users\Kurmangali\Documents\dataset\J\325.jpg,J,val,716
+C:\Users\Kurmangali\Documents\dataset\J\310.jpg,J,test,716
+C:\Users\Kurmangali\Documents\dataset\J\315.jpg,J,test,716
+C:\Users\Kurmangali\Documents\dataset\J\320.jpg,J,test,716
+C:\Users\Kurmangali\Documents\dataset\J\325.jpg,J,test,716
 C:\Users\Kurmangali\Documents\dataset\J\330.jpg,J,train,717
 C:\Users\Kurmangali\Documents\dataset\J\335.jpg,J,train,717
 C:\Users\Kurmangali\Documents\dataset\J\340.jpg,J,train,717
@@ -2749,7 +2749,7 @@ C:\Users\Kurmangali\Documents\dataset\NN\330.jpg,NN,train,1175
 C:\Users\Kurmangali\Documents\dataset\NN\335.jpg,NN,train,1175
 C:\Users\Kurmangali\Documents\dataset\NN\340.jpg,NN,train,1175
 C:\Users\Kurmangali\Documents\dataset\NN\345.jpg,NN,train,1175
-C:\Users\Kurmangali\Documents\dataset\NN\35.jpg,NN,val,1177
+C:\Users\Kurmangali\Documents\dataset\NN\35.jpg,NN,test,1177
 C:\Users\Kurmangali\Documents\dataset\NN\350.jpg,NN,train,1175
 C:\Users\Kurmangali\Documents\dataset\NN\355.jpg,NN,train,1175
 C:\Users\Kurmangali\Documents\dataset\NN\360.jpg,NN,train,1175
@@ -2771,7 +2771,7 @@ C:\Users\Kurmangali\Documents\dataset\NN\430.jpg,NN,train,1175
 C:\Users\Kurmangali\Documents\dataset\NN\435.jpg,NN,train,1175
 C:\Users\Kurmangali\Documents\dataset\NN\440.jpg,NN,train,1175
 C:\Users\Kurmangali\Documents\dataset\NN\445.jpg,NN,train,1175
-C:\Users\Kurmangali\Documents\dataset\NN\45.jpg,NN,val,1177
+C:\Users\Kurmangali\Documents\dataset\NN\45.jpg,NN,test,1177
 C:\Users\Kurmangali\Documents\dataset\NN\450.jpg,NN,train,1175
 C:\Users\Kurmangali\Documents\dataset\NN\455.jpg,NN,train,1175
 C:\Users\Kurmangali\Documents\dataset\NN\460.jpg,NN,train,1175
@@ -2782,7 +2782,7 @@ C:\Users\Kurmangali\Documents\dataset\NN\480.jpg,NN,train,1175
 C:\Users\Kurmangali\Documents\dataset\NN\485.jpg,NN,train,1175
 C:\Users\Kurmangali\Documents\dataset\NN\490.jpg,NN,train,1175
 C:\Users\Kurmangali\Documents\dataset\NN\495.jpg,NN,test,1179
-C:\Users\Kurmangali\Documents\dataset\NN\5.jpg,NN,val,1177
+C:\Users\Kurmangali\Documents\dataset\NN\5.jpg,NN,test,1177
 C:\Users\Kurmangali\Documents\dataset\NN\50.jpg,NN,test,1176
 C:\Users\Kurmangali\Documents\dataset\NN\500.jpg,NN,test,1179
 C:\Users\Kurmangali\Documents\dataset\NN\55.jpg,NN,test,1176
