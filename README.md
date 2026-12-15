@@ -50,10 +50,9 @@ python realtime_demo.py --backend yolo --weights runs/yolo/cls/weights/best.pt
 python realtime_demo.py --backend mediapipe --weights runs/mediapipe/best.pt
 
 python realtime_demo.py --backend vit --benchmark 300    # FPS өлшеу
-python realtime_demo.py --backend vit --video test.mp4 --save out.mp4
 ```
 
-Клавиатура: `q` — шығу, `c` — тазалау, `Space` — бос орын, `Backspace` — өшіру, `s` — кадр сақтау.
+Клавиатура: `q` — шығу, `s` — кадр сақтау. Экранда тек болжанған әріп көрсетіледі.
 
 ## Соңғы нәтижелер (642 тест кадры)
 
