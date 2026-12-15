@@ -1,14 +1,8 @@
-#!/usr/bin/env python
-# -*- coding: utf-8 -*-
 """
-Қазақ дактилін нақты уақытта тану — дербес демо.
-
-Іске қосу:
     python realtime_demo.py --backend vit --weights runs/vit/best.pt
     python realtime_demo.py --backend yolo --weights runs/yolo/cls/weights/best.pt
     python realtime_demo.py --backend mediapipe --weights runs/mediapipe/best.pt
 
-Экранда тек болжанған әріп көрсетіледі. q — шығу, s — кадр сақтау.
 """
 
 from __future__ import annotations
@@ -237,20 +231,23 @@ class LandmarkBackend:
 
 
 def build_backend(name, weights, device):
-    return {"yolo": YoloBackend, "vit": VitBackend, "mediapipe": LandmarkBackend}[name](weights, device)
+    return {"yolo": YoloBackend, 
+            "vit": VitBackend, 
+            "mediapipe": LandmarkBackend}[name](weights, device)
 
 
 def default_weights(backend: str) -> str:
-    return {"vit": "runs/vit/best.pt", "yolo": "runs/yolo/cls/weights/best.pt",
+    return {"vit": "runs/vit/best.pt", 
+            "yolo": "runs/yolo/cls/weights/best.pt",
             "mediapipe": "runs/mediapipe/best.pt"}[backend]
 
 
 def parse_args(argv=None):
-    p = argparse.ArgumentParser(description="Қазақ дактилі — нақты уақыт демосы")
+    p = argparse.ArgumentParser(description="DEMO")
     p.add_argument("--backend", choices=["vit", "yolo", "mediapipe"], default="vit")
     p.add_argument("--weights", default=None)
     p.add_argument("--camera", type=int, default=0)
-    p.add_argument("--benchmark", type=int, default=0, help="N кадрдан кейін тоқтап, FPS көрсету")
+    p.add_argument("--benchmark", type=int, default=0, help="FPS")
     return p.parse_args(argv)
 
 
@@ -259,7 +256,7 @@ def main(argv=None) -> int:
     device = "cuda:0" if torch.cuda.is_available() else "cpu"
     weights = args.weights or default_weights(args.backend)
     if not Path(weights).exists():
-        print(f"салмақтар жоқ: {weights}\nАлдымен ноутбукта модельді оқытыңыз.")
+        print(f"Error {weights}\n")
         return 2
 
     detector = HandDetector()
@@ -322,8 +319,6 @@ def main(argv=None) -> int:
         detector.close()
 
     total = time.perf_counter() - t_start
-    print(f"кадрлар: {frames} | қол табылмады: {no_hand} ({100 * no_hand / max(1, frames):.1f} %)")
-    print(f"орташа inference: {t_infer / max(1, frames) * 1000:.2f} мс | FPS: {frames / max(1e-6, total):.1f}")
     return 0
 
 
